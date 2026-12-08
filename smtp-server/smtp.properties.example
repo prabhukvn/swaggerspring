@@ -1,0 +1,28 @@
+# Copy to smtp.properties and run:  java -jar target/local-smtp-server.jar serve --config smtp.properties
+
+# --- Listener (where your apps submit mail) ---
+# Keep 127.0.0.1 unless you also set auth.username/auth.password, or you will run an open relay.
+listen.host=127.0.0.1
+listen.port=2525
+#auth.username=app
+#auth.password=change-me
+
+# Name used in EHLO and Message-IDs. Should be a real DNS name whose A record and
+# reverse (PTR) record match your public IP, e.g. mail.example.com
+#hostname=mail.example.com
+
+max.message.size=26214400
+max.recipients=100
+
+# --- Outbound delivery (straight to each recipient's MX on port 25) ---
+#dns.server=8.8.8.8
+delivery.require.tls=false
+delivery.verify.tls=false
+delivery.max.attempts=8
+delivery.retry.initial.seconds=60
+spool.dir=spool
+
+# --- DKIM (strongly recommended; create a key with the genkey command) ---
+#dkim.domain=example.com
+#dkim.selector=mail
+#dkim.private.key=/path/to/dkim-private.pem

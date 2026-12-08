@@ -1,0 +1,4 @@
+target/
+spool/
+smtp.properties
+*.pem
