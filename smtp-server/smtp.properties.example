@@ -14,7 +14,23 @@ listen.port=2525
 max.message.size=26214400
 max.recipients=100
 
-# --- Outbound delivery (straight to each recipient's MX on port 25) ---
+# --- Relay through an email provider (RECOMMENDED for customer email) ---
+# When relay.host is set, all mail goes to the provider instead of straight to recipients' MX servers.
+# Examples (use the SMTP credentials from your provider's dashboard):
+#   Amazon SES : relay.host=email-smtp.us-east-1.amazonaws.com  relay.port=587
+#   Postmark   : relay.host=smtp.postmarkapp.com                relay.port=587
+#   SendGrid   : relay.host=smtp.sendgrid.net  relay.username=apikey
+#   Mailgun    : relay.host=smtp.mailgun.org                    relay.port=587
+#relay.host=email-smtp.us-east-1.amazonaws.com
+#relay.port=587
+# starttls (port 587) | ssl (port 465) | none
+#relay.tls=starttls
+#relay.verify.tls=true
+#relay.username=YOUR_SMTP_USERNAME
+# ${NAME} reads an environment variable, so the secret doesn't have to live in this file:
+#relay.password=${SMTP_RELAY_PASSWORD}
+
+# --- Direct delivery (only used when relay.host is NOT set) ---
 #dns.server=8.8.8.8
 delivery.require.tls=false
 delivery.verify.tls=false

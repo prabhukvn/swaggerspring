@@ -1,5 +1,10 @@
 # Local SMTP server (direct delivery)
 
+> **Sending to customers?** Use relay mode (below). Mail delivered straight from your own IP is
+> usually junked or rejected by Gmail and Outlook until that IP builds a reputation, and one blocklisting
+> stops all of your mail. A transactional email provider solves that. Your apps still only talk to
+> `localhost:2525`.
+
 A small SMTP server with no dependencies (JDK 11+ only) that you run on your own machine. Your apps,
 scripts or mail client hand mail to it on `localhost:2525`. It then looks up each recipient domain's MX
 records and delivers the mail **directly** to that domain's mail server on port 25. You don't need
@@ -61,7 +66,43 @@ java -jar target/local-smtp-server.jar genkey --domain yourdomain.com --selector
 Any setting can be overridden on the command line with `-Dsmtp.<name>=<value>`, e.g.
 `java -Dsmtp.listen.port=2600 -jar target/local-smtp-server.jar`.
 
-## Will the mail actually arrive?
+## Relay mode (recommended for customer email)
+
+Set `relay.host` and the server stops doing MX lookups. It sends every message to your email provider,
+over TLS (verified by default) and logged in with your provider's SMTP credentials:
+
+```properties
+relay.host=email-smtp.us-east-1.amazonaws.com   # or smtp.postmarkapp.com, smtp.sendgrid.net, smtp.mailgun.org...
+relay.port=587
+relay.tls=starttls                              # or ssl for port 465
+relay.username=YOUR_SMTP_USERNAME
+relay.password=${SMTP_RELAY_PASSWORD}           # read from an environment variable
+```
+
+- If the relay is down, or the login fails, mail **stays queued and is retried** rather than bounced.
+  A wrong password is logged as `login to ... failed` on every attempt.
+- The password is never sent over an unencrypted connection, except to a server on this machine.
+- The provider handles IP reputation, bounces, spam complaints and suppression lists. Set up its
+  bounce/complaint webhooks or notifications, and stop mailing addresses that bounce or complain.
+
+### Checklist before mailing customers
+
+1. **Verify your sending domain with the provider.** It will give you the SPF and DKIM DNS records to
+   add. Also publish DMARC: `_dmarc.yourdomain.com TXT "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com"`.
+2. **Send from your own domain**, e.g. `orders@yourdomain.com`, never a gmail.com address.
+3. **Marketing / bulk mail** must include an unsubscribe link and a `List-Unsubscribe` header
+   (Gmail and Yahoo require one-click unsubscribe for bulk senders). It must only go to people who
+   opted in (CAN-SPAM, GDPR, CASL). Keep transactional mail (receipts, password resets) separate from
+   marketing, ideally on its own subdomain.
+4. **Keep spam complaints under 0.1%** (Gmail's hard limit is 0.3%).
+5. **Ramp up volume gradually** on a new account or domain.
+6. Run this server on an always-on machine, not a laptop that sleeps. Queued mail waits in
+   `spool/` and resumes on restart, but nothing is sent while the machine is off.
+
+## Direct delivery: will the mail actually arrive?
+
+Direct delivery is used when `relay.host` is not set. It suits notifications to yourself or internal
+mail, not customers.
 
 The software side is done. Whether Gmail, Outlook and other providers *accept* mail from your
 machine depends on your network and DNS:

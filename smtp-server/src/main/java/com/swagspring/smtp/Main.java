@@ -78,13 +78,14 @@ public final class Main {
 
 	private static void serve(Config config) throws Exception {
 		DkimSigner signer = config.dkimEnabled() ? DkimSigner.fromConfig(config) : null;
-		DirectDeliverer deliverer = new DirectDeliverer(new MxResolver(config.dnsServer), new SmtpClient(config));
+		DirectDeliverer deliverer = DirectDeliverer.fromConfig(config);
 		DeliveryQueue queue = new DeliveryQueue(config, deliverer, signer);
 		queue.start();
 		SmtpServer server = new SmtpServer(config, queue);
 		server.start();
 		System.out.println("Local SMTP server on " + config.listenHost + ":" + server.getPort() + ", hostname "
 				+ config.hostname + (signer != null ? ", DKIM d=" + config.dkimDomain : ", DKIM off")
+				+ (config.relayEnabled() ? ", relaying via " + config.relayRoute() : ", direct MX delivery")
 				+ ". Point your mail client or app at it.");
 		CountDownLatch stop = new CountDownLatch(1);
 		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -119,7 +120,7 @@ public final class Main {
 		if (config.dkimEnabled()) {
 			data = DkimSigner.fromConfig(config).sign(data);
 		}
-		DirectDeliverer deliverer = new DirectDeliverer(new MxResolver(config.dnsServer), new SmtpClient(config));
+		DirectDeliverer deliverer = DirectDeliverer.fromConfig(config);
 		Map<String, List<String>> byDomain = new LinkedHashMap<>();
 		for (String r : to) {
 			byDomain.computeIfAbsent(Envelope.domainOf(r), d -> new ArrayList<>()).add(r);

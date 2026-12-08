@@ -18,14 +18,35 @@ public final class DirectDeliverer {
 
 	private final MxResolver resolver;
 	private final SmtpClient client;
+	private final SmtpClient.Route relay;
 
+	/** Direct delivery to each domain's MX. */
 	public DirectDeliverer(MxResolver resolver, SmtpClient client) {
+		this(resolver, client, null);
+	}
+
+	/** If {@code relay} is not null, all mail goes through it instead of to the MX servers. */
+	public DirectDeliverer(MxResolver resolver, SmtpClient client, SmtpClient.Route relay) {
 		this.resolver = resolver;
 		this.client = client;
+		this.relay = relay;
+	}
+
+	public static DirectDeliverer fromConfig(Config c) {
+		return new DirectDeliverer(new MxResolver(c.dnsServer), new SmtpClient(c),
+				c.relayEnabled() ? c.relayRoute() : null);
 	}
 
 	/** All recipients must belong to {@code domain}. Never throws: every recipient gets a result. */
 	public Map<String, Result> deliverToDomain(String domain, String from, List<String> recipients, byte[] data) {
+		if (relay != null) {
+			try {
+				return client.deliver(relay, from, recipients, data);
+			} catch (IOException e) {
+				LOG.warning("relay " + relay + " unavailable: " + e.getMessage());
+				return all(recipients, Status.TEMPORARY_FAILURE, "relay " + relay + ": " + e.getMessage());
+			}
+		}
 		List<String> hosts;
 		try {
 			hosts = resolver.resolve(domain);

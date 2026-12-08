@@ -38,6 +38,45 @@ public final class Config {
 	public int connectTimeoutSeconds = 30;
 	public int readTimeoutSeconds = 300;
 
+	/**
+	 * Relay ("smarthost"): when relay.host is set, every message goes to this server (for example a
+	 * transactional email provider such as Amazon SES, Postmark, SendGrid or Mailgun) instead of
+	 * straight to the recipients' MX servers.
+	 */
+	public String relayHost;
+	public int relayPort = 587;
+	/** none | starttls | ssl (implicit TLS, usually port 465). */
+	public String relayTls = "starttls";
+	public boolean relayVerifyTls = true;
+	public String relayUsername;
+	public String relayPassword;
+
+	public boolean relayEnabled() {
+		return notBlank(relayHost);
+	}
+
+	public SmtpClient.Route relayRoute() {
+		SmtpClient.TlsMode mode;
+		switch (relayTls.trim().toLowerCase(java.util.Locale.ROOT)) {
+		case "none":
+			mode = SmtpClient.TlsMode.NONE;
+			break;
+		case "ssl":
+		case "tls":
+		case "implicit":
+			mode = SmtpClient.TlsMode.IMPLICIT;
+			break;
+		case "starttls":
+			mode = SmtpClient.TlsMode.STARTTLS;
+			break;
+		default:
+			throw new IllegalArgumentException("relay.tls must be none, starttls or ssl, not " + relayTls);
+		}
+		String user = notBlank(relayUsername) ? relayUsername.trim() : null;
+		return new SmtpClient.Route(relayHost.trim(), relayPort, mode, relayVerifyTls, user,
+				user == null ? null : (relayPassword == null ? "" : relayPassword));
+	}
+
 	/** Optional DNS server for MX lookups (e.g. 8.8.8.8); defaults to the system resolver. */
 	public String dnsServer;
 
@@ -85,12 +124,31 @@ public final class Config {
 		c.deliveryThreads = intProp(p, "delivery.threads", c.deliveryThreads);
 		c.connectTimeoutSeconds = intProp(p, "connect.timeout.seconds", c.connectTimeoutSeconds);
 		c.readTimeoutSeconds = intProp(p, "read.timeout.seconds", c.readTimeoutSeconds);
+		c.relayHost = p.getProperty("relay.host");
+		c.relayPort = intProp(p, "relay.port", c.relayPort);
+		c.relayTls = p.getProperty("relay.tls", c.relayTls);
+		c.relayVerifyTls = Boolean.parseBoolean(p.getProperty("relay.verify.tls", "true"));
+		c.relayUsername = p.getProperty("relay.username");
+		c.relayPassword = env(p.getProperty("relay.password"));
+		c.authPassword = env(c.authPassword);
 		c.dnsServer = p.getProperty("dns.server");
 		c.spoolDir = p.getProperty("spool.dir", c.spoolDir);
 		c.dkimDomain = p.getProperty("dkim.domain");
 		c.dkimSelector = p.getProperty("dkim.selector");
 		c.dkimPrivateKey = p.getProperty("dkim.private.key");
 		return c;
+	}
+
+	/** Lets secrets be written as ${ENV_VAR} so they don't have to sit in the properties file. */
+	static String env(String value) {
+		if (value != null && value.startsWith("${") && value.endsWith("}")) {
+			String v = System.getenv(value.substring(2, value.length() - 1));
+			if (v == null) {
+				throw new IllegalArgumentException("environment variable " + value + " is not set");
+			}
+			return v;
+		}
+		return value;
 	}
 
 	private static int intProp(Properties p, String key, int def) {
