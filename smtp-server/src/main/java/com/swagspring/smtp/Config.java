@@ -32,50 +32,32 @@ public final class Config {
 	public boolean deliveryRequireTls = false;
 	/** Verify the remote server's certificate. Most MTAs don't, because MX certificates rarely match. */
 	public boolean deliveryVerifyTls = false;
-	public int deliveryMaxAttempts = 6;
+	/** Keep retrying temporary failures this long before giving up (mail servers use 3-5 days). */
+	public int deliveryMaxAgeHours = 72;
 	public int deliveryRetryInitialSeconds = 60;
+	/** Upper bound for the exponential backoff between attempts. */
+	public int deliveryRetryMaxSeconds = 3600;
+	/**
+	 * Local IP to send from. Set it to the public IP whose reverse DNS (PTR) matches {@link #hostname},
+	 * or the receiving servers may see mail coming from another address of this machine.
+	 */
+	public String deliveryBindAddress;
+	/** Connect to MX servers over IPv4 when possible. IPv6 sending needs its own PTR and SPF entries. */
+	public boolean deliveryPreferIpv4 = true;
+	/** Simultaneous connections to one recipient domain; big providers throttle more than a few. */
+	public int deliveryMaxConnectionsPerDomain = 3;
+	/** Messages per hour to one recipient domain (0 = no limit). Keep it low while a new IP warms up. */
+	public int deliveryMaxPerDomainPerHour = 0;
+
+	/** Addresses that hard-bounced; mail to them is refused at RCPT TO. One address per line. */
+	public String suppressionFile = "suppressed.txt";
+	/** Every final outcome (delivered / bounced) is appended here as one JSON object per line. */
+	public String deliveryLogFile = "deliveries.jsonl";
+	/** Optional URL that receives each delivery event as a JSON POST, e.g. an endpoint in your app. */
+	public String eventsWebhookUrl;
 	public int deliveryThreads = 4;
 	public int connectTimeoutSeconds = 30;
 	public int readTimeoutSeconds = 300;
-
-	/**
-	 * Relay ("smarthost"): when relay.host is set, every message goes to this server (for example a
-	 * transactional email provider such as Amazon SES, Postmark, SendGrid or Mailgun) instead of
-	 * straight to the recipients' MX servers.
-	 */
-	public String relayHost;
-	public int relayPort = 587;
-	/** none | starttls | ssl (implicit TLS, usually port 465). */
-	public String relayTls = "starttls";
-	public boolean relayVerifyTls = true;
-	public String relayUsername;
-	public String relayPassword;
-
-	public boolean relayEnabled() {
-		return notBlank(relayHost);
-	}
-
-	public SmtpClient.Route relayRoute() {
-		SmtpClient.TlsMode mode;
-		switch (relayTls.trim().toLowerCase(java.util.Locale.ROOT)) {
-		case "none":
-			mode = SmtpClient.TlsMode.NONE;
-			break;
-		case "ssl":
-		case "tls":
-		case "implicit":
-			mode = SmtpClient.TlsMode.IMPLICIT;
-			break;
-		case "starttls":
-			mode = SmtpClient.TlsMode.STARTTLS;
-			break;
-		default:
-			throw new IllegalArgumentException("relay.tls must be none, starttls or ssl, not " + relayTls);
-		}
-		String user = notBlank(relayUsername) ? relayUsername.trim() : null;
-		return new SmtpClient.Route(relayHost.trim(), relayPort, mode, relayVerifyTls, user,
-				user == null ? null : (relayPassword == null ? "" : relayPassword));
-	}
 
 	/** Optional DNS server for MX lookups (e.g. 8.8.8.8); defaults to the system resolver. */
 	public String dnsServer;
@@ -119,36 +101,26 @@ public final class Config {
 		c.deliveryPort = intProp(p, "delivery.port", c.deliveryPort);
 		c.deliveryRequireTls = Boolean.parseBoolean(p.getProperty("delivery.require.tls", "false"));
 		c.deliveryVerifyTls = Boolean.parseBoolean(p.getProperty("delivery.verify.tls", "false"));
-		c.deliveryMaxAttempts = intProp(p, "delivery.max.attempts", c.deliveryMaxAttempts);
+		c.deliveryMaxAgeHours = intProp(p, "delivery.max.age.hours", c.deliveryMaxAgeHours);
 		c.deliveryRetryInitialSeconds = intProp(p, "delivery.retry.initial.seconds", c.deliveryRetryInitialSeconds);
+		c.deliveryRetryMaxSeconds = intProp(p, "delivery.retry.max.seconds", c.deliveryRetryMaxSeconds);
+		c.deliveryBindAddress = p.getProperty("delivery.bind.address");
+		c.deliveryPreferIpv4 = Boolean.parseBoolean(p.getProperty("delivery.prefer.ipv4", "true"));
+		c.deliveryMaxConnectionsPerDomain = intProp(p, "delivery.max.connections.per.domain",
+				c.deliveryMaxConnectionsPerDomain);
+		c.deliveryMaxPerDomainPerHour = intProp(p, "delivery.max.per.domain.per.hour", c.deliveryMaxPerDomainPerHour);
+		c.suppressionFile = p.getProperty("suppression.file", c.suppressionFile);
+		c.deliveryLogFile = p.getProperty("delivery.log.file", c.deliveryLogFile);
+		c.eventsWebhookUrl = p.getProperty("events.webhook.url");
 		c.deliveryThreads = intProp(p, "delivery.threads", c.deliveryThreads);
 		c.connectTimeoutSeconds = intProp(p, "connect.timeout.seconds", c.connectTimeoutSeconds);
 		c.readTimeoutSeconds = intProp(p, "read.timeout.seconds", c.readTimeoutSeconds);
-		c.relayHost = p.getProperty("relay.host");
-		c.relayPort = intProp(p, "relay.port", c.relayPort);
-		c.relayTls = p.getProperty("relay.tls", c.relayTls);
-		c.relayVerifyTls = Boolean.parseBoolean(p.getProperty("relay.verify.tls", "true"));
-		c.relayUsername = p.getProperty("relay.username");
-		c.relayPassword = env(p.getProperty("relay.password"));
-		c.authPassword = env(c.authPassword);
 		c.dnsServer = p.getProperty("dns.server");
 		c.spoolDir = p.getProperty("spool.dir", c.spoolDir);
 		c.dkimDomain = p.getProperty("dkim.domain");
 		c.dkimSelector = p.getProperty("dkim.selector");
 		c.dkimPrivateKey = p.getProperty("dkim.private.key");
 		return c;
-	}
-
-	/** Lets secrets be written as ${ENV_VAR} so they don't have to sit in the properties file. */
-	static String env(String value) {
-		if (value != null && value.startsWith("${") && value.endsWith("}")) {
-			String v = System.getenv(value.substring(2, value.length() - 1));
-			if (v == null) {
-				throw new IllegalArgumentException("environment variable " + value + " is not set");
-			}
-			return v;
-		}
-		return value;
 	}
 
 	private static int intProp(Properties p, String key, int def) {

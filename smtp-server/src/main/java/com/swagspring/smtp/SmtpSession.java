@@ -187,6 +187,11 @@ final class SmtpSession implements Runnable {
 			reply("452 Too many recipients");
 			return;
 		}
+		String refusal = handler.checkRecipient(addr);
+		if (refusal != null) {
+			reply(refusal);
+			return;
+		}
 		rcpts.add(addr);
 		reply("250 OK");
 	}

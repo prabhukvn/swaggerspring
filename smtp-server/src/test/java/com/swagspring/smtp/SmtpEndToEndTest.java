@@ -46,30 +46,52 @@ class SmtpEndToEndTest {
 	private SmtpServer submission;
 	private DeliveryQueue queue;
 	private final Map<String, Result> finalResults = new ConcurrentHashMap<>();
+	private Integer maxAgeHours;
 
 	@BeforeEach
 	void startRemoteMx() throws Exception {
 		Config mxConfig = new Config();
 		mxConfig.listenPort = 0;
 		mxConfig.hostname = "mx.example.test";
-		remoteMx = new SmtpServer(mxConfig, env -> {
-			if (remoteFailuresLeft.getAndDecrement() > 0) {
-				throw new IllegalStateException("simulated temporary failure"); // answered with 451
+		remoteMx = new SmtpServer(mxConfig, new MessageHandler() {
+			@Override
+			public String accept(Envelope env) {
+				if (remoteFailuresLeft.getAndDecrement() > 0) {
+					throw new IllegalStateException("simulated temporary failure"); // answered with 451
+				}
+				received.add(env);
+				return "remote-1";
 			}
-			received.add(env);
-			return "remote-1";
+
+			@Override
+			public String checkRecipient(String rcpt) {
+				if (rcpt.startsWith("unknown@")) {
+					return "550 5.1.1 The email account that you tried to reach does not exist";
+				}
+				if (rcpt.startsWith("spamcheck@")) {
+					return "550 5.7.1 Message rejected: sending IP is on a block list";
+				}
+				if (rcpt.startsWith("busy@")) {
+					return "451 4.7.1 Try again later";
+				}
+				return null;
+			}
 		});
 		remoteMx.start();
 	}
 
 	private void startLocal(String user, String pass) throws Exception {
 		Config c = new Config();
+		c.suppressionFile = spool.resolve("suppressed.txt").toString();
+		c.deliveryLogFile = spool.resolve("deliveries.jsonl").toString();
+		c.spoolDir = spool.resolve("queue").toString();
 		c.listenPort = 0;
 		c.hostname = "relay.local.test";
-		c.spoolDir = spool.toString();
 		c.deliveryPort = remoteMx.getPort();
 		c.deliveryRetryInitialSeconds = 1;
-		c.deliveryMaxAttempts = 3;
+		if (maxAgeHours != null) {
+			c.deliveryMaxAgeHours = maxAgeHours;
+		}
 		c.authUsername = user;
 		c.authPassword = pass;
 		MxResolver stubDns = new MxResolver(null) {
@@ -81,7 +103,7 @@ class SmtpEndToEndTest {
 				return Collections.singletonList("127.0.0.1");
 			}
 		};
-		queue = new DeliveryQueue(c, new DirectDeliverer(stubDns, new SmtpClient(c)), null);
+		queue = new DeliveryQueue(c, new DirectDeliverer(stubDns, new SmtpClient(c)), null, new BounceTracker(c));
 		queue.setListener((env, rcpt, result) -> finalResults.put(rcpt, result));
 		queue.start();
 		submission = new SmtpServer(c, queue);
@@ -156,8 +178,10 @@ class SmtpEndToEndTest {
 
 	@Test
 	void resumesMessagesLeftInTheSpool() throws Exception {
-		Files.write(spool.resolve("abc123.eml"), "Subject: left over\r\n\r\nbody\r\n".getBytes(StandardCharsets.US_ASCII));
-		Files.write(spool.resolve("abc123.env"), Arrays.asList("me@sender.test", "friend@example.test"));
+		Files.createDirectories(spool.resolve("queue"));
+		Files.write(spool.resolve("queue/abc123.eml"),
+				"Subject: left over\r\n\r\nbody\r\n".getBytes(StandardCharsets.US_ASCII));
+		Files.write(spool.resolve("queue/abc123.env"), Arrays.asList("me@sender.test", "friend@example.test"));
 		startLocal(null, null);
 		Envelope got = received.poll(10, TimeUnit.SECONDS);
 		assertTrue(got != null, "spooled message was not delivered");
@@ -215,8 +239,50 @@ class SmtpEndToEndTest {
 		}
 	}
 
+	@Test
+	void hardBounceIsSuppressedAndRefusedNextTime() throws Exception {
+		startLocal(null, null);
+		submit("shop@sender.test", "unknown@example.test", "spamcheck@example.test", "friend@example.test");
+		waitFor(() -> finalResults.size() == 3);
+		assertEquals(Status.PERMANENT_FAILURE, finalResults.get("unknown@example.test").status);
+		assertEquals(Status.PERMANENT_FAILURE, finalResults.get("spamcheck@example.test").status);
+		assertEquals(Status.DELIVERED, finalResults.get("friend@example.test").status);
+
+		List<String> suppressed = Files.readAllLines(spool.resolve("suppressed.txt"));
+		assertEquals(Collections.singletonList("unknown@example.test"), suppressed,
+				"only the non-existent address is suppressed, not the spam-policy rejection");
+		String log = new String(Files.readAllBytes(spool.resolve("deliveries.jsonl")), StandardCharsets.UTF_8);
+		assertTrue(log.contains("\"event\":\"bounced\",\"id\""), log);
+		assertTrue(log.contains("\"to\":\"friend@example.test\""), log);
+		assertTrue(log.contains("\"event\":\"failed\""), log);
+
+		try (Client c = new Client(submission.getPort())) {
+			c.expect("220");
+			c.send("HELO app");
+			c.expect("250");
+			c.send("MAIL FROM:<shop@sender.test>");
+			c.expect("250");
+			c.send("RCPT TO:<Unknown@Example.test>");
+			c.expect("550");
+			c.send("RCPT TO:<friend@example.test>");
+			c.expect("250");
+		}
+	}
+
+	@Test
+	void givesUpWhenTheRetryWindowEnds() throws Exception {
+		maxAgeHours = 0;
+		startLocal(null, null);
+		submit("shop@sender.test", "busy@example.test");
+		waitFor(() -> finalResults.containsKey("busy@example.test"));
+		Result r = finalResults.get("busy@example.test");
+		assertEquals(Status.PERMANENT_FAILURE, r.status);
+		assertTrue(r.detail.startsWith("gave up: 451"), r.detail);
+		assertFalse(spool.resolve("suppressed.txt").toFile().exists(), "temporary failures must not suppress");
+	}
+
 	private String[] listSpool() {
-		String[] names = spool.toFile().list();
+		String[] names = spool.resolve("queue").toFile().list();
 		return names == null ? new String[0] : names;
 	}
 

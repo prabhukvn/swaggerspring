@@ -1,137 +1,142 @@
-# Local SMTP server (direct delivery)
+# Local SMTP server (direct delivery, no third-party senders)
 
-> **Sending to customers?** Use relay mode (below). Mail delivered straight from your own IP is
-> usually junked or rejected by Gmail and Outlook until that IP builds a reputation, and one blocklisting
-> stops all of your mail. A transactional email provider solves that. Your apps still only talk to
-> `localhost:2525`.
+A self-contained mail server (JDK 11+, no dependencies). Your apps hand mail to it on `localhost:2525`.
+It delivers each message **directly** to the recipient's mail server (the MX of gmail.com,
+outlook.com, the customer's company domain, ...). No email provider or relay is involved.
 
-A small SMTP server with no dependencies (JDK 11+ only) that you run on your own machine. Your apps,
-scripts or mail client hand mail to it on `localhost:2525`. It then looks up each recipient domain's MX
-records and delivers the mail **directly** to that domain's mail server on port 25. You don't need
-Gmail, SendGrid or any other relay.
+- SMTP listener: EHLO/HELO, MAIL, RCPT, DATA, SIZE, 8BITMIME, PIPELINING, optional AUTH PLAIN/LOGIN
+- MX lookup with preference order, implicit MX and null-MX handling; IPv4 preferred, fixed source IP
+- Opportunistic STARTTLS (or required TLS with certificate checks)
+- **DKIM signing** (rsa-sha256, relaxed/relaxed) and a `genkey` command
+- On-disk queue; temporary failures retried with backoff for up to **72 hours**
+- **Bounce handling:** addresses that don't exist go on a suppression list and are refused from then on
+- **Delivery log** (`deliveries.jsonl`) and an optional **webhook** that POSTs every outcome to your app
+- **Per-domain throttling** (connections and messages/hour) for warming up a new IP
+- **`doctor` command** that checks everything receivers look at: PTR, SPF, DKIM, DMARC, blocklists, port 25
 
-Features:
+## What the machine needs
 
-- SMTP listener (EHLO/HELO, MAIL, RCPT, DATA, RSET, NOOP, VRFY, QUIT, SIZE, 8BITMIME, PIPELINING)
-- Optional `AUTH PLAIN` / `AUTH LOGIN`, so the listener can be exposed beyond localhost safely
-- MX lookup with preference ordering, implicit-MX fallback and null-MX (RFC 7505) handling
-- Outbound delivery with opportunistic **STARTTLS** (or required TLS, optionally with certificate checks)
-- Per-recipient results: `2xx` delivered, `5xx` bounced, `4xx`/network errors retried with exponential backoff
-- On-disk spool, so queued mail survives a restart
-- **DKIM signing** (rsa-sha256, relaxed/relaxed) and a `genkey` command that prints the DNS record
+Big mailbox providers decide whether to accept your mail mostly from the sending machine's IP and
+DNS. The software can't fix these, so check them first:
 
-## Build
+| Requirement | Why |
+|---|---|
+| **Outbound port 25 open** | Delivery to MX servers only happens on port 25. Most home ISPs and AWS/GCP/Azure block it by default; many VPS hosts open it on request. |
+| **Static public IPv4** | Reputation is tied to the IP. Behind home NAT with a dynamic IP, direct delivery won't work reliably. |
+| **Reverse DNS (PTR)** | The IP's PTR must be your mail hostname, e.g. `mail.yourdomain.com`, and that name must point back to the IP. It is set by whoever owns the IP (your VPS/hosting provider). Gmail rejects mail without it. |
+| **IP not on blocklists** | Check Spamhaus etc. before you start; `doctor` does this. |
+
+A small VPS from a host that allows port 25 and lets you set PTR records is the usual setup. Run this
+server there, and point your apps at it (over localhost, or over the network with AUTH).
+
+## Setup, step by step
 
 ```bash
-cd smtp-server
-mvn package            # runs the tests and builds target/local-smtp-server.jar
+cd smtp-server && mvn package
+cp smtp.properties.example smtp.properties
+
+# 1. DKIM key; publish the TXT record it prints
+java -jar target/local-smtp-server.jar genkey --domain yourdomain.com --selector mail --out /etc/smtp/dkim.pem
 ```
 
-## Run
+2. In `smtp.properties`, set `hostname=mail.yourdomain.com`, `delivery.bind.address=<public IP>` and the `dkim.*` lines.
+3. DNS records for `yourdomain.com`:
+   - `mail.yourdomain.com  A    <public IP>`
+   - PTR for `<public IP>` → `mail.yourdomain.com`, set at your hosting provider
+   - `yourdomain.com  TXT  "v=spf1 ip4:<public IP> -all"` (merge with any existing SPF record)
+   - `mail._domainkey.yourdomain.com  TXT  "v=DKIM1; k=rsa; p=..."` (printed by `genkey`)
+   - `_dmarc.yourdomain.com  TXT  "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com"`
+4. Check everything:
 
 ```bash
-java -jar target/local-smtp-server.jar serve                          # defaults: 127.0.0.1:2525
-java -jar target/local-smtp-server.jar serve --config smtp.properties  # see smtp.properties.example
+java -jar target/local-smtp-server.jar doctor --config smtp.properties --domain yourdomain.com
+```
+```
+[ OK ] Hostname: mail.yourdomain.com -> [203.0.113.10]
+[ OK ] Reverse DNS: 203.0.113.10 -> mail.yourdomain.com -> 203.0.113.10
+[ OK ] SPF: 203.0.113.10 is allowed by v=spf1 ip4:203.0.113.10 -all
+[ OK ] DKIM: mail._domainkey.yourdomain.com matches /etc/smtp/dkim.pem
+[ OK ] DMARC: v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com
+[ OK ] Blocklist: not listed on zen.spamhaus.org
+[ OK ] Port 25: outbound connections work (gmail-smtp-in.l.google.com answered)
 ```
 
-Then send through it from anything that speaks SMTP, for example:
+5. Start it, and send a test to a Gmail address you own. In Gmail, use *Show original*: SPF, DKIM and DMARC
+   should all say **PASS**.
 
-```python
-import smtplib
-with smtplib.SMTP("localhost", 2525) as s:
-    s.sendmail("me@yourdomain.com", ["friend@gmail.com"], "Subject: Hi\r\n\r\nHello!\r\n")
+```bash
+java -jar target/local-smtp-server.jar serve --config smtp.properties
 ```
 
-For Spring Boot (`spring-boot-starter-mail`):
+## Sending from your app
+
+Any SMTP client works. For Spring Boot (`spring-boot-starter-mail`):
 
 ```properties
 spring.mail.host=localhost
 spring.mail.port=2525
 ```
 
-### Other commands
+Always send from an address on your own domain (`orders@yourdomain.com`), the same domain you set up DKIM for.
 
-```bash
-# Send one message right now, without the server (prints the result for each recipient)
-java -jar target/local-smtp-server.jar send --from me@yourdomain.com --to friend@gmail.com \
-     --subject "Hello" --body "Sent straight from my machine"
+If a recipient is on the suppression list, the server refuses it immediately at `RCPT TO` with
+`550 5.1.1 ... suppressed`, so your app finds out at send time.
 
-# Show where mail for a domain would go
-java -jar target/local-smtp-server.jar mx gmail.com
+### Delivery results
 
-# Create a DKIM key and print the TXT record to publish
-java -jar target/local-smtp-server.jar genkey --domain yourdomain.com --selector mail --out dkim.pem
+Each final outcome is appended to `deliveries.jsonl`, and POSTed to `events.webhook.url` if one is set:
+
+```json
+{"time":"2026-12-08T10:54:00Z","event":"bounced","id":"49f82732f1824f32","from":"orders@yourdomain.com",
+ "to":"bad@example.net","suppressed":true,"detail":"550 5.1.1 No such user"}
 ```
 
-Any setting can be overridden on the command line with `-Dsmtp.<name>=<value>`, e.g.
-`java -Dsmtp.listen.port=2600 -jar target/local-smtp-server.jar`.
+| `event` | Meaning |
+|---|---|
+| `delivered` | The recipient's server accepted the message (it may still file it as spam). |
+| `bounced` | The address doesn't exist. It is added to `suppressed.txt`; delete the line to allow it again. |
+| `failed` | Permanent rejection for another reason (often spam/policy, e.g. `5.7.x`: check your setup), or still undeliverable after 72 h. The address is **not** suppressed. |
 
-## Relay mode (recommended for customer email)
+Messages that are accepted and *later* bounced (asynchronous bounces) are sent to the envelope sender's
+mailbox. Watch that mailbox, or ask for inbound bounce processing as a follow-up.
 
-Set `relay.host` and the server stops doing MX lookups. It sends every message to your email provider,
-over TLS (verified by default) and logged in with your provider's SMTP credentials:
+## Warming up a new IP
+
+A brand-new IP that suddenly sends thousands of mails gets throttled (`421`/`451`) or blocked. Start low
+and increase over 2–4 weeks:
 
 ```properties
-relay.host=email-smtp.us-east-1.amazonaws.com   # or smtp.postmarkapp.com, smtp.sendgrid.net, smtp.mailgun.org...
-relay.port=587
-relay.tls=starttls                              # or ssl for port 465
-relay.username=YOUR_SMTP_USERNAME
-relay.password=${SMTP_RELAY_PASSWORD}           # read from an environment variable
+delivery.max.per.domain.per.hour=50     # e.g. week 1: 50, week 2: 200, week 3: 1000, then 0 = no limit
+delivery.max.connections.per.domain=3
 ```
 
-- If the relay is down, or the login fails, mail **stays queued and is retried** rather than bounced.
-  A wrong password is logged as `login to ... failed` on every attempt.
-- The password is never sent over an unencrypted connection, except to a server on this machine.
-- The provider handles IP reputation, bounces, spam complaints and suppression lists. Set up its
-  bounce/complaint webhooks or notifications, and stop mailing addresses that bounce or complain.
+Throttled mail waits in the queue; nothing is lost. Start with your most engaged customers
+(transactional mail: receipts, password resets) before any newsletters.
 
-### Checklist before mailing customers
+## Rules for customer email
 
-1. **Verify your sending domain with the provider.** It will give you the SPF and DKIM DNS records to
-   add. Also publish DMARC: `_dmarc.yourdomain.com TXT "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com"`.
-2. **Send from your own domain**, e.g. `orders@yourdomain.com`, never a gmail.com address.
-3. **Marketing / bulk mail** must include an unsubscribe link and a `List-Unsubscribe` header
-   (Gmail and Yahoo require one-click unsubscribe for bulk senders). It must only go to people who
-   opted in (CAN-SPAM, GDPR, CASL). Keep transactional mail (receipts, password resets) separate from
-   marketing, ideally on its own subdomain.
-4. **Keep spam complaints under 0.1%** (Gmail's hard limit is 0.3%).
-5. **Ramp up volume gradually** on a new account or domain.
-6. Run this server on an always-on machine, not a laptop that sleeps. Queued mail waits in
-   `spool/` and resumes on restart, but nothing is sent while the machine is off.
-
-## Direct delivery: will the mail actually arrive?
-
-Direct delivery is used when `relay.host` is not set. It suits notifications to yourself or internal
-mail, not customers.
-
-The software side is done. Whether Gmail, Outlook and other providers *accept* mail from your
-machine depends on your network and DNS:
-
-1. **Outbound port 25 must be open.** Most home ISPs and cloud providers (AWS, GCP, Azure) block it.
-   Check with `nc -vz gmail-smtp-in.l.google.com 25` (or `telnet ... 25`). If it hangs, ask your
-   provider to unblock it or run this on a host that allows it.
-2. **Use a domain you control.** Put it in the `From` address.
-3. **Reverse DNS (PTR).** Your public IP's PTR record should resolve to a name, and that name should
-   resolve back to the IP. Set `hostname=` to that name. Gmail rejects mail from IPs without PTR.
-4. **SPF.** Publish a TXT record on your domain, e.g. `v=spf1 ip4:<your-public-ip> -all`.
-5. **DKIM.** Run `genkey`, publish the printed TXT record and set the `dkim.*` settings.
-6. **DMARC.** For example, `_dmarc.yourdomain.com TXT "v=DMARC1; p=none; rua=mailto:you@yourdomain.com"`.
-7. **Residential IPs** are often listed in Spamhaus PBL, and many providers refuse them whatever you
-   do. A small VPS with port 25 open and a PTR record you can set is the dependable setup.
+- **Marketing mail** needs consent (GDPR/CAN-SPAM/CASL), a visible unsubscribe link and a one-click
+  `List-Unsubscribe` + `List-Unsubscribe-Post` header, which Gmail and Yahoo require for bulk senders. Add
+  them in your app when building the message.
+- Keep spam complaints below **0.1%** (Gmail blocks at 0.3%). Register the domain with
+  [Google Postmaster Tools](https://postmaster.google.com) and Microsoft SNDS to watch your reputation.
+- Never buy lists or mail old, unverified addresses; the bounce rate will burn the IP.
 
 ## Security
 
-- By default the listener binds to `127.0.0.1`, so only programs on this machine can use it. If you
-  set `listen.host=0.0.0.0`, also set `auth.username` and `auth.password`. Otherwise you are running
-  an **open relay**, and spammers will find it within hours.
-- The submission listener has no TLS, so send AUTH credentials only over localhost or a trusted network.
-- Outbound TLS is opportunistic by default and doesn't verify certificates. Postfix and most MTAs
-  behave the same way, because MX certificates rarely match. Set `delivery.require.tls=true` and
-  `delivery.verify.tls=true` for strict delivery.
+- The listener binds to `127.0.0.1` by default. If you open it to the network (`listen.host=0.0.0.0`),
+  set `auth.username`/`auth.password` and firewall it to your app servers. **An open relay will be found
+  by spammers within hours and the IP blocklisted.**
+- Keep the DKIM private key readable only by the server's user.
 
-## Behavior notes
+## All commands
 
-- If a message permanently fails (unknown domain, `5xx` reply, or the server gave up after
-  `delivery.max.attempts`), it is logged. No bounce email is generated, because the sender is local.
-- The default retry schedule is 1, 2, 4, 8, 16, 32 and 64 minutes, which is about 2 hours in total.
-  This also gets through greylisting.
+```
+serve   [--config FILE]                  run the server (default)
+send    --from A --to B[,C] --subject S (--body T | --body-file F | --eml F) [--config FILE]
+mx      DOMAIN                           show a domain's mail servers
+doctor  [--domain D] [--ip IP] [--config FILE]
+genkey  --domain D [--selector S] [--out FILE]
+```
+
+Any setting can be overridden with `-Dsmtp.<name>=<value>`.

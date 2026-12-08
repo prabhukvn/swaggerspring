@@ -1,4 +1,16 @@
 # Copy to smtp.properties and run:  java -jar target/local-smtp-server.jar serve --config smtp.properties
+# Then check the setup with:         java -jar target/local-smtp-server.jar doctor --config smtp.properties
+
+# --- Identity (must match DNS) ---
+# The name your public IP's reverse DNS (PTR) points to; it must resolve back to that IP.
+hostname=mail.yourdomain.com
+# The public IP to send from (the one with the PTR record and in your SPF record).
+#delivery.bind.address=203.0.113.10
+
+# --- DKIM (required for good deliverability; create with the genkey command) ---
+#dkim.domain=yourdomain.com
+#dkim.selector=mail
+#dkim.private.key=/etc/smtp/dkim.pem
 
 # --- Listener (where your apps submit mail) ---
 # Keep 127.0.0.1 unless you also set auth.username/auth.password, or you will run an open relay.
@@ -6,39 +18,24 @@ listen.host=127.0.0.1
 listen.port=2525
 #auth.username=app
 #auth.password=change-me
-
-# Name used in EHLO and Message-IDs. Should be a real DNS name whose A record and
-# reverse (PTR) record match your public IP, e.g. mail.example.com
-#hostname=mail.example.com
-
 max.message.size=26214400
 max.recipients=100
 
-# --- Relay through an email provider (RECOMMENDED for customer email) ---
-# When relay.host is set, all mail goes to the provider instead of straight to recipients' MX servers.
-# Examples (use the SMTP credentials from your provider's dashboard):
-#   Amazon SES : relay.host=email-smtp.us-east-1.amazonaws.com  relay.port=587
-#   Postmark   : relay.host=smtp.postmarkapp.com                relay.port=587
-#   SendGrid   : relay.host=smtp.sendgrid.net  relay.username=apikey
-#   Mailgun    : relay.host=smtp.mailgun.org                    relay.port=587
-#relay.host=email-smtp.us-east-1.amazonaws.com
-#relay.port=587
-# starttls (port 587) | ssl (port 465) | none
-#relay.tls=starttls
-#relay.verify.tls=true
-#relay.username=YOUR_SMTP_USERNAME
-# ${NAME} reads an environment variable, so the secret doesn't have to live in this file:
-#relay.password=${SMTP_RELAY_PASSWORD}
-
-# --- Direct delivery (only used when relay.host is NOT set) ---
-#dns.server=8.8.8.8
+# --- Delivery ---
+delivery.prefer.ipv4=true
 delivery.require.tls=false
 delivery.verify.tls=false
-delivery.max.attempts=8
+delivery.max.age.hours=72
 delivery.retry.initial.seconds=60
-spool.dir=spool
+delivery.retry.max.seconds=3600
+# Warm-up limits for a new IP (0 = unlimited)
+delivery.max.per.domain.per.hour=0
+delivery.max.connections.per.domain=3
+#dns.server=1.1.1.1
 
-# --- DKIM (strongly recommended; create a key with the genkey command) ---
-#dkim.domain=example.com
-#dkim.selector=mail
-#dkim.private.key=/path/to/dkim-private.pem
+# --- Files ---
+spool.dir=spool
+suppression.file=suppressed.txt
+delivery.log.file=deliveries.jsonl
+# POST every delivery outcome as JSON to your app:
+#events.webhook.url=http://localhost:8080/mail-events

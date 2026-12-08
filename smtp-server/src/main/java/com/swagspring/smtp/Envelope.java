@@ -13,6 +13,8 @@ public final class Envelope {
 	public final String id;
 	public final String from;
 	public final byte[] data;
+	/** When the message was first accepted (epoch millis); used for the retry deadline. */
+	public final long queuedAt;
 	private final Set<String> pending;
 
 	public Envelope(String from, Collection<String> recipients, byte[] data) {
@@ -20,6 +22,11 @@ public final class Envelope {
 	}
 
 	public Envelope(String id, String from, Collection<String> recipients, byte[] data) {
+		this(id, from, recipients, data, System.currentTimeMillis());
+	}
+
+	public Envelope(String id, String from, Collection<String> recipients, byte[] data, long queuedAt) {
+		this.queuedAt = queuedAt;
 		this.id = id;
 		this.from = from;
 		this.data = data;

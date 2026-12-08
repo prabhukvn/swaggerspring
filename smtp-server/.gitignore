@@ -2,3 +2,5 @@ target/
 spool/
 smtp.properties
 *.pem
+suppressed.txt
+deliveries.jsonl

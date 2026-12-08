@@ -22,11 +22,13 @@ import com.swagspring.smtp.SmtpClient.Status;
 
 /**
  * Accepts messages from the SMTP listener, stores them in the spool directory and delivers them
- * straight to each recipient domain's MX, retrying temporary failures with exponential backoff.
+ * straight to each recipient domain's MX. Temporary failures are retried with exponential backoff
+ * until {@code delivery.max.age.hours}; hard bounces are suppressed; every outcome is recorded.
  */
 public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 
 	private static final Logger LOG = Logger.getLogger(DeliveryQueue.class.getName());
+	private static final String QUEUED_PREFIX = "#queued=";
 
 	/** Notified for every final per-recipient outcome (delivered, bounced, or given up). */
 	public interface Listener {
@@ -36,14 +38,18 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 	private final Config config;
 	private final DirectDeliverer deliverer;
 	private final DkimSigner signer;
+	private final BounceTracker tracker;
+	private final DomainThrottle throttle;
 	private final Path spool;
 	private final ScheduledExecutorService scheduler;
 	private volatile Listener listener = (e, r, res) -> { };
 
-	public DeliveryQueue(Config config, DirectDeliverer deliverer, DkimSigner signer) {
+	public DeliveryQueue(Config config, DirectDeliverer deliverer, DkimSigner signer, BounceTracker tracker) {
 		this.config = config;
 		this.deliverer = deliverer;
 		this.signer = signer;
+		this.tracker = tracker;
+		this.throttle = new DomainThrottle(config.deliveryMaxConnectionsPerDomain, config.deliveryMaxPerDomainPerHour);
 		this.spool = Paths.get(config.spoolDir);
 		this.scheduler = Executors.newScheduledThreadPool(config.deliveryThreads, r -> {
 			Thread t = new Thread(r, "smtp-delivery");
@@ -68,11 +74,16 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 					Files.deleteIfExists(envFile);
 					continue;
 				}
-				List<String> lines = Files.readAllLines(envFile, StandardCharsets.UTF_8);
+				List<String> lines = new ArrayList<>(Files.readAllLines(envFile, StandardCharsets.UTF_8));
+				long queuedAt = Files.getLastModifiedTime(eml).toMillis();
+				if (!lines.isEmpty() && lines.get(0).startsWith(QUEUED_PREFIX)) {
+					queuedAt = Long.parseLong(lines.remove(0).substring(QUEUED_PREFIX.length()));
+				}
 				if (lines.size() < 2) {
 					continue;
 				}
-				Envelope env = new Envelope(id, lines.get(0), lines.subList(1, lines.size()), Files.readAllBytes(eml));
+				Envelope env = new Envelope(id, lines.get(0), lines.subList(1, lines.size()), Files.readAllBytes(eml),
+						queuedAt);
 				scheduleAll(env);
 				resumed++;
 			}
@@ -80,6 +91,15 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 		if (resumed > 0) {
 			LOG.info("resumed " + resumed + " queued message(s) from " + spool.toAbsolutePath());
 		}
+	}
+
+	@Override
+	public String checkRecipient(String recipient) {
+		if (tracker.isSuppressed(recipient)) {
+			return "550 5.1.1 <" + recipient + "> previously hard-bounced and is suppressed (see "
+					+ config.suppressionFile + ")";
+		}
+		return null;
 	}
 
 	@Override
@@ -108,8 +128,14 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 	}
 
 	private void attempt(Envelope env, String domain, List<String> rcpts, int attempt) {
+		long wait = throttle.tryAcquire(domain, System.currentTimeMillis());
+		if (wait > 0) {
+			schedule(env, domain, rcpts, attempt, wait); // throttled: not counted as an attempt
+			return;
+		}
 		try {
 			Map<String, Result> results = deliverer.deliverToDomain(domain, env.from, rcpts, env.data);
+			boolean expired = System.currentTimeMillis() - env.queuedAt >= config.deliveryMaxAgeHours * 3_600_000L;
 			List<String> retry = new ArrayList<>();
 			for (Map.Entry<String, Result> e : results.entrySet()) {
 				Result r = e.getValue();
@@ -119,9 +145,9 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 				} else if (r.status == Status.PERMANENT_FAILURE) {
 					LOG.warning(env.id + " rejected for <" + e.getKey() + ">: " + r.detail);
 					done(env, e.getKey(), r);
-				} else if (attempt >= config.deliveryMaxAttempts) {
-					LOG.warning(env.id + " giving up on <" + e.getKey() + "> after " + attempt + " attempts: "
-							+ r.detail);
+				} else if (expired) {
+					LOG.warning(env.id + " giving up on <" + e.getKey() + "> after " + config.deliveryMaxAgeHours
+							+ "h (" + attempt + " attempts): " + r.detail);
 					done(env, e.getKey(), new Result(Status.PERMANENT_FAILURE, "gave up: " + r.detail));
 				} else {
 					LOG.info(env.id + " deferred for <" + e.getKey() + "> (attempt " + attempt + "): " + r.detail);
@@ -129,12 +155,15 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 				}
 			}
 			if (!retry.isEmpty()) {
-				long delay = (long) config.deliveryRetryInitialSeconds << Math.min(attempt - 1, 20);
+				long delay = Math.min((long) config.deliveryRetryInitialSeconds << Math.min(attempt - 1, 20),
+						config.deliveryRetryMaxSeconds);
 				schedule(env, domain, retry, attempt + 1, delay);
 			}
 		} catch (RuntimeException e) {
 			LOG.log(Level.SEVERE, "unexpected delivery error for " + env.id, e);
 			schedule(env, domain, rcpts, attempt + 1, config.deliveryRetryInitialSeconds);
+		} finally {
+			throttle.release(domain);
 		}
 	}
 
@@ -142,6 +171,7 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 		synchronized (env) { // keep spool updates for one message in order across domain threads
 			updateSpool(env, rcpt);
 		}
+		tracker.record(env, rcpt, r);
 		listener.onFinalResult(env, rcpt, r);
 	}
 
@@ -160,6 +190,7 @@ public final class DeliveryQueue implements MessageHandler, AutoCloseable {
 
 	private synchronized void writeEnvelope(Envelope env) throws IOException {
 		List<String> lines = new ArrayList<>();
+		lines.add(QUEUED_PREFIX + env.queuedAt);
 		lines.add(env.from);
 		lines.addAll(env.pendingRecipients());
 		Path tmp = spool.resolve(env.id + ".env.tmp");

@@ -5,6 +5,8 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -74,93 +76,32 @@ public final class SmtpClient {
 		this.config = config;
 	}
 
-	/** How TLS is used on a connection. */
-	public enum TlsMode {
-		/** Plain text only. */
-		NONE,
-		/** Upgrade with STARTTLS when offered, otherwise continue in plain text (normal MX-to-MX behaviour). */
-		OPPORTUNISTIC,
-		/** Fail unless STARTTLS succeeds (typical for relays on port 587). */
-		STARTTLS,
-		/** TLS from the first byte (relays on port 465). */
-		IMPLICIT
-	}
-
-	/** Where and how to connect. */
-	public static final class Route {
-		final String host;
-		final int port;
-		final TlsMode tls;
-		final boolean verifyCertificate;
-		final String username;
-		final String password;
-
-		public Route(String host, int port, TlsMode tls, boolean verifyCertificate, String username,
-				String password) {
-			this.host = host;
-			this.port = port;
-			this.tls = tls;
-			this.verifyCertificate = verifyCertificate;
-			this.username = username;
-			this.password = password;
-		}
-
-		@Override
-		public String toString() {
-			return host + ":" + port;
-		}
-	}
-
-	/** Delivers to an MX host using the direct-delivery settings from the config. */
+	/**
+	 * Delivers to {@code host}. Throws IOException when the conversation could not get as far as
+	 * per-recipient answers (connection refused, timeout, TLS failure...), so the caller can try the next MX.
+	 */
 	public Map<String, Result> deliver(String host, String from, List<String> recipients, byte[] data)
 			throws IOException {
-		TlsMode tls = config.deliveryRequireTls ? TlsMode.STARTTLS : TlsMode.OPPORTUNISTIC;
-		return deliver(new Route(host, config.deliveryPort, tls, config.deliveryVerifyTls, null, null), from,
-				recipients, data);
-	}
-
-	/**
-	 * Delivers through {@code route}. Throws IOException when the conversation could not get as far as
-	 * per-recipient answers (connection refused, timeout, TLS or login failure...), so the caller can try
-	 * another host or retry later.
-	 */
-	public Map<String, Result> deliver(Route route, String from, List<String> recipients, byte[] data)
-			throws IOException {
-		String host = route.host;
-		Socket socket = new Socket();
+		Socket socket = connect(host);
 		try {
-			socket.connect(new InetSocketAddress(host, route.port), config.connectTimeoutSeconds * 1000);
 			socket.setSoTimeout(config.readTimeoutSeconds * 1000);
-			if (route.tls == TlsMode.IMPLICIT) {
-				socket = startTls(socket, host, route.verifyCertificate);
-			}
 			Conn c = new Conn(socket);
 			Reply greet = c.read();
 			if (!greet.ok()) {
 				return failAll(recipients, greet);
 			}
 			List<String> ext = ehlo(c);
-			boolean secure = route.tls == TlsMode.IMPLICIT;
-			if (!secure && route.tls != TlsMode.NONE) {
-				boolean required = route.tls == TlsMode.STARTTLS;
-				if (has(ext, "STARTTLS")) {
-					Reply r = c.cmd("STARTTLS");
-					if (r.code == 220) {
-						socket = startTls(socket, host, route.verifyCertificate);
-						c = new Conn(socket);
-						ext = ehlo(c);
-						secure = true;
-					} else if (required) {
-						throw new IOException(host + " refused STARTTLS: " + r.text());
-					}
-				} else if (required) {
-					throw new IOException(host + " does not offer STARTTLS");
+			if (has(ext, "STARTTLS")) {
+				Reply r = c.cmd("STARTTLS");
+				if (r.code == 220) {
+					socket = startTls(socket, host);
+					c = new Conn(socket);
+					ext = ehlo(c);
+				} else if (config.deliveryRequireTls) {
+					throw new IOException(host + " refused STARTTLS: " + r.text());
 				}
-			}
-			if (route.username != null) {
-				socket.setSoTimeout(config.connectTimeoutSeconds * 1000); // don't hang on a stalled login
-				authenticate(c, ext, route, secure, socket);
-				socket.setSoTimeout(config.readTimeoutSeconds * 1000);
+			} else if (config.deliveryRequireTls) {
+				throw new IOException(host + " does not offer STARTTLS");
 			}
 
 			String mailCmd = "MAIL FROM:<" + from + ">";
@@ -214,6 +155,41 @@ public final class SmtpClient {
 		}
 	}
 
+	/** Connects to the first reachable address of {@code host}, from the configured source IP. */
+	private Socket connect(String host) throws IOException {
+		InetAddress bind = Config.notBlank(config.deliveryBindAddress)
+				? InetAddress.getByName(config.deliveryBindAddress.trim())
+				: null;
+		List<InetAddress> addresses = new ArrayList<>();
+		for (InetAddress a : InetAddress.getAllByName(host)) {
+			if (bind != null && (bind instanceof Inet4Address) != (a instanceof Inet4Address)) {
+				continue; // can't reach an IPv6 address from an IPv4 source, and vice versa
+			}
+			addresses.add(a);
+		}
+		if (config.deliveryPreferIpv4) {
+			addresses.sort((x, y) -> Boolean.compare(!(x instanceof Inet4Address), !(y instanceof Inet4Address)));
+		}
+		if (addresses.isEmpty()) {
+			throw new IOException(host + " has no address reachable from " + bind);
+		}
+		IOException last = null;
+		for (InetAddress a : addresses) {
+			Socket s = new Socket();
+			try {
+				if (bind != null) {
+					s.bind(new InetSocketAddress(bind, 0));
+				}
+				s.connect(new InetSocketAddress(a, config.deliveryPort), config.connectTimeoutSeconds * 1000);
+				return s;
+			} catch (IOException e) {
+				s.close();
+				last = e;
+			}
+		}
+		throw new IOException(host + ": " + last.getMessage(), last);
+	}
+
 	private List<String> ehlo(Conn c) throws IOException {
 		Reply r = c.cmd("EHLO " + config.hostname);
 		if (r.ok()) {
@@ -230,46 +206,10 @@ public final class SmtpClient {
 		return new ArrayList<>();
 	}
 
-	/** Logs in to a relay. Failures throw IOException so the mail stays queued instead of bouncing. */
-	private void authenticate(Conn c, List<String> ext, Route route, boolean secure, Socket socket)
-			throws IOException {
-		if (!secure && !socket.getInetAddress().isLoopbackAddress()) {
-			throw new IOException("refusing to send the password for " + route + " over an unencrypted connection");
-		}
-		String mechs = "";
-		for (String e : ext) {
-			if (e.startsWith("AUTH ") || e.startsWith("AUTH=")) {
-				mechs += " " + e.substring(5) + " ";
-			}
-		}
-		Reply r;
-		if (mechs.contains(" PLAIN ")) {
-			r = c.cmd("AUTH PLAIN " + b64("\0" + route.username + "\0" + route.password));
-		} else if (mechs.contains(" LOGIN ")) {
-			r = c.cmd("AUTH LOGIN");
-			if (r.code == 334) {
-				r = c.cmd(b64(route.username));
-			}
-			if (r.code == 334) {
-				r = c.cmd(b64(route.password));
-			}
-		} else {
-			throw new IOException(route + " offers no supported AUTH mechanism (PLAIN or LOGIN)");
-		}
-		if (r.code != 235) {
-			c.quietQuit();
-			throw new IOException("login to " + route + " failed: " + r.text());
-		}
-	}
-
-	private static String b64(String s) {
-		return java.util.Base64.getEncoder().encodeToString(s.getBytes(StandardCharsets.UTF_8));
-	}
-
-	private Socket startTls(Socket plain, String host, boolean verify) throws IOException {
+	private Socket startTls(Socket plain, String host) throws IOException {
 		try {
 			SSLSocketFactory factory;
-			if (verify) {
+			if (config.deliveryVerifyTls) {
 				factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
 			} else {
 				SSLContext ctx = SSLContext.getInstance("TLS");
@@ -277,7 +217,7 @@ public final class SmtpClient {
 				factory = ctx.getSocketFactory();
 			}
 			SSLSocket ssl = (SSLSocket) factory.createSocket(plain, host, plain.getPort(), true);
-			if (verify) {
+			if (config.deliveryVerifyTls) {
 				SSLParameters params = ssl.getSSLParameters();
 				params.setEndpointIdentificationAlgorithm("HTTPS");
 				ssl.setSSLParameters(params);

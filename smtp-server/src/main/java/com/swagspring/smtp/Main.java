@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.logging.Logger;
 
 import com.swagspring.smtp.SmtpClient.Result;
 import com.swagspring.smtp.SmtpClient.Status;
@@ -27,6 +28,8 @@ public final class Main {
 			"  send    --from ADDR --to ADDR[,ADDR] --subject TEXT (--body TEXT | --body-file FILE | --eml FILE)",
 			"          [--config FILE]                Deliver one message right now, without the server",
 			"  mx      DOMAIN [--config FILE]          Show the mail servers a domain's MX records point to",
+			"  doctor  [--domain DOMAIN] [--ip PUBLIC_IP] [--config FILE]",
+			"                                         Check reverse DNS, SPF, DKIM, DMARC, blocklists and port 25",
 			"  genkey  --domain DOMAIN [--selector S] [--out FILE]",
 			"                                         Create a DKIM key and print the DNS record to publish",
 			"",
@@ -67,6 +70,9 @@ public final class Main {
 		case "genkey":
 			genkey(opts);
 			break;
+		case "doctor":
+			doctor(config, opts);
+			break;
 		case "help":
 		case "-h":
 			System.out.println(USAGE);
@@ -76,16 +82,54 @@ public final class Main {
 		}
 	}
 
+	private static void doctor(Config config, Map<String, String> opts) {
+		String domain = opts.get("domain");
+		if (domain == null) {
+			domain = config.dkimEnabled() ? config.dkimDomain.trim() : null;
+		}
+		if (domain == null && config.hostname.indexOf('.') > 0) {
+			domain = config.hostname.substring(config.hostname.indexOf('.') + 1);
+		}
+		if (domain == null) {
+			fail("doctor needs --domain (the domain in your From: addresses)");
+		}
+		String ip = opts.get("ip");
+		if (ip == null) {
+			ip = Config.notBlank(config.deliveryBindAddress) ? config.deliveryBindAddress.trim()
+					: Doctor.detectPublicIp();
+		}
+		MxResolver dns = new MxResolver(config.dnsServer);
+		int failures = new Doctor(config, dns::lookup).run(domain, ip);
+		System.exit(failures == 0 ? 0 : 1);
+	}
+
+	private static void startupWarnings(Config config) {
+		Logger log = Logger.getLogger(Main.class.getName());
+		if (!config.hostname.contains(".") || config.hostname.startsWith("localhost")) {
+			log.warning("hostname '" + config.hostname + "' is not a public FQDN; set hostname= to the name your "
+					+ "IP's reverse DNS points to, or receivers will reject your mail");
+		}
+		if (!config.dkimEnabled()) {
+			log.warning("DKIM is not configured; Gmail, Outlook and Yahoo will junk or reject unsigned mail. "
+					+ "Run the genkey command.");
+		}
+		if (!"127.0.0.1".equals(config.listenHost) && !"localhost".equals(config.listenHost)
+				&& !"::1".equals(config.listenHost) && !config.authRequired()) {
+			log.warning("listening on " + config.listenHost + " WITHOUT authentication: this is an open relay. "
+					+ "Set auth.username and auth.password.");
+		}
+	}
+
 	private static void serve(Config config) throws Exception {
+		startupWarnings(config);
 		DkimSigner signer = config.dkimEnabled() ? DkimSigner.fromConfig(config) : null;
-		DirectDeliverer deliverer = DirectDeliverer.fromConfig(config);
-		DeliveryQueue queue = new DeliveryQueue(config, deliverer, signer);
+		DirectDeliverer deliverer = new DirectDeliverer(new MxResolver(config.dnsServer), new SmtpClient(config));
+		DeliveryQueue queue = new DeliveryQueue(config, deliverer, signer, new BounceTracker(config));
 		queue.start();
 		SmtpServer server = new SmtpServer(config, queue);
 		server.start();
 		System.out.println("Local SMTP server on " + config.listenHost + ":" + server.getPort() + ", hostname "
 				+ config.hostname + (signer != null ? ", DKIM d=" + config.dkimDomain : ", DKIM off")
-				+ (config.relayEnabled() ? ", relaying via " + config.relayRoute() : ", direct MX delivery")
 				+ ". Point your mail client or app at it.");
 		CountDownLatch stop = new CountDownLatch(1);
 		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -120,16 +164,26 @@ public final class Main {
 		if (config.dkimEnabled()) {
 			data = DkimSigner.fromConfig(config).sign(data);
 		}
-		DirectDeliverer deliverer = DirectDeliverer.fromConfig(config);
+		DirectDeliverer deliverer = new DirectDeliverer(new MxResolver(config.dnsServer), new SmtpClient(config));
+		BounceTracker tracker = new BounceTracker(config);
+		Envelope env = new Envelope(from, to, data);
+		boolean allOk = true;
 		Map<String, List<String>> byDomain = new LinkedHashMap<>();
 		for (String r : to) {
+			if (tracker.isSuppressed(r)) {
+				System.out.println(r + ": SKIPPED (on the suppression list after an earlier hard bounce)");
+				allOk = false;
+				continue;
+			}
 			byDomain.computeIfAbsent(Envelope.domainOf(r), d -> new ArrayList<>()).add(r);
 		}
-		boolean allOk = true;
 		for (Map.Entry<String, List<String>> e : byDomain.entrySet()) {
 			for (Map.Entry<String, Result> r : deliverer.deliverToDomain(e.getKey(), from, e.getValue(), data)
 					.entrySet()) {
 				System.out.println(r.getKey() + ": " + r.getValue());
+				if (r.getValue().status != Status.TEMPORARY_FAILURE) {
+					tracker.record(env, r.getKey(), r.getValue());
+				}
 				allOk &= r.getValue().status == Status.DELIVERED;
 			}
 		}
