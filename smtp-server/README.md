@@ -14,6 +14,9 @@ outlook.com, the customer's company domain, ...). No email provider or relay is 
 - **Per-domain throttling** (connections and messages/hour) for warming up a new IP
 - **`doctor` command** that checks everything receivers look at: PTR, SPF, DKIM, DMARC, blocklists, port 25
 
+> **Deploying on AWS Lightsail?** Follow [deploy/lightsail/README.md](deploy/lightsail/README.md): one
+> script creates the server and static IP, installs this as a service and prints your DNS records.
+
 ## What the machine needs
 
 Big mailbox providers decide whether to accept your mail mostly from the sending machine's IP and

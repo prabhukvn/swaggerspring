@@ -49,9 +49,9 @@ public final class Doctor {
 		System.out.println();
 
 		if (ip == null) {
-			fail("Sending IP", "this machine has no public IPv4 address, so it is behind NAT. Pass --ip with "
-					+ "your public IP. Home connections usually can't get the static IP and reverse DNS that "
-					+ "direct delivery needs; use a server or VPS with a static IP.");
+			fail("Sending IP", "this machine has no public IPv4 address of its own. On AWS/Lightsail and other "
+					+ "clouds the static IP is mapped onto a private address: set public.ip= in the config or "
+					+ "pass --ip. On a home connection, use a server with a static IP instead.");
 		} else if (isPrivate(ip)) {
 			fail("Sending IP", ip + " is a private address. Mail leaves through your router's public IP; pass "
 					+ "--ip with that address.");

@@ -8,6 +8,7 @@ import java.security.KeyPairGenerator;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,6 +33,7 @@ public final class Main {
 			"                                         Check reverse DNS, SPF, DKIM, DMARC, blocklists and port 25",
 			"  genkey  --domain DOMAIN [--selector S] [--out FILE]",
 			"                                         Create a DKIM key and print the DNS record to publish",
+			"  dkim-record [--key FILE]               Print the public key (p= value) for an existing DKIM key",
 			"",
 			"Any setting can also be given as -Dsmtp.<name>=<value>, e.g. -Dsmtp.listen.port=2526");
 
@@ -73,6 +75,10 @@ public final class Main {
 		case "doctor":
 			doctor(config, opts);
 			break;
+		case "dkim-record":
+			System.out.println(Doctor.publicKeyBase64(Path.of(opts.containsKey("key") ? opts.get("key")
+					: require(Collections.singletonMap("key", config.dkimPrivateKey), "key"))));
+			break;
 		case "help":
 		case "-h":
 			System.out.println(USAGE);
@@ -94,6 +100,9 @@ public final class Main {
 			fail("doctor needs --domain (the domain in your From: addresses)");
 		}
 		String ip = opts.get("ip");
+		if (ip == null && Config.notBlank(config.publicIp)) {
+			ip = config.publicIp.trim();
+		}
 		if (ip == null) {
 			ip = Config.notBlank(config.deliveryBindAddress) ? config.deliveryBindAddress.trim()
 					: Doctor.detectPublicIp();

@@ -1,0 +1,22 @@
+[Unit]
+Description=Local SMTP server (direct MX delivery)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=smtp
+Group=smtp
+WorkingDirectory=/var/lib/smtp
+ExecStart=@JAVA@ -Xmx256m -XX:+UseSerialGC -jar /opt/smtp/local-smtp-server.jar serve --config /etc/smtp/smtp.properties
+Restart=always
+RestartSec=5
+# Sandboxing: the service can only write to its data directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/smtp
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

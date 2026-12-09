@@ -42,6 +42,11 @@ public final class Config {
 	 * or the receiving servers may see mail coming from another address of this machine.
 	 */
 	public String deliveryBindAddress;
+	/**
+	 * The public IP receivers see, for the doctor command. Needed on AWS, Lightsail and most clouds, where
+	 * the static public IP is mapped onto a private address and the machine can't see it.
+	 */
+	public String publicIp;
 	/** Connect to MX servers over IPv4 when possible. IPv6 sending needs its own PTR and SPF entries. */
 	public boolean deliveryPreferIpv4 = true;
 	/** Simultaneous connections to one recipient domain; big providers throttle more than a few. */
@@ -105,6 +110,7 @@ public final class Config {
 		c.deliveryRetryInitialSeconds = intProp(p, "delivery.retry.initial.seconds", c.deliveryRetryInitialSeconds);
 		c.deliveryRetryMaxSeconds = intProp(p, "delivery.retry.max.seconds", c.deliveryRetryMaxSeconds);
 		c.deliveryBindAddress = p.getProperty("delivery.bind.address");
+		c.publicIp = p.getProperty("public.ip");
 		c.deliveryPreferIpv4 = Boolean.parseBoolean(p.getProperty("delivery.prefer.ipv4", "true"));
 		c.deliveryMaxConnectionsPerDomain = intProp(p, "delivery.max.connections.per.domain",
 				c.deliveryMaxConnectionsPerDomain);
